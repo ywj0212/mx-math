@@ -1,0 +1,331 @@
+그러면 다음 사항을 꼭 유념하고 다음 요청을 수행해.
+
+[매 신기능 구현 마다 다음을 수행]
+1. 추가 기능을 구현한다.
+2. 나중에 손보기 쉽게, 잘못된 위치에 있는 것은 옮겨주고. 그렇게 파일을 분할해서 잘 정리해줘.
+3. 파일 이동으로 인해서 고장난 test.cpp, test2.cpp ... 를 고쳐줘.
+4. testN.cpp를 만들고 지금 추가한 기능들이 이미 있는 애들과 포함해서 잘 동작하는지 검토할 수 있게 해줘.
+
+
+
+확장 아이디어
+
+3D Transform Toolkit
+
+제공된 translate/scale/rotate/lookAt/perspective/ortho 외에 TRS 조립·분해(composeTRS, decomposeTRS), quat↔Euler 변환, lookRotation, 회전축 추출, 행렬 정규직교화(Gram-Schmidt/Polar) 같은 실시간 렌더링 유틸리티.
+mat4 특화 역행렬/전치 곱, mat4×vec3/vec4 헬퍼, 장면 단위 변환(뷰-프로젝션, 인스턴스 행렬 스택), normalTransform, determinant 기반 카메라 핸디 함수.
+기하 보조 타입: ray, plane, aabb/obb/sphere 구조와 교차 테스트, barycentric 계산, 삼중곱/혼성곱, 방향/좌표계 구축(orthonormalBasis, projectOntoPlane).
+추가 쿼터니언 연산: fromEuler, toEuler, lookAt, log/exp, squad, slerp 오버로드(스칼라 t 외 ease 함수), 미분/적분 보조.
+
+--------
+
+- (우선순위 중간)
+  - 3D Transform Toolkit 및 수학 도구(TRS 조립·분해, quat↔Euler 변환, 정규직교화, 추가 쿼터니언 연산, 미적분 보조 등)
+- (우선순위 낮음)
+  - PID 제어기(단순 PID, 1차/2차 시스템 대응, 벡터/행렬 상태, 적응형 게인 등)
+  - 확장된 이징 함수(추가 이징 함수, 커스텀 이징 함수 생성기 등)
+  - bezier 곡선 도구(1D/2D/3D 베지어 곡선, 곡면, 분할/병합, 길이 매핑 등)
+- (우선순위 매우 낮음)
+  - 푸리에 변환 도구(1D/2D FFT, 역변환, 주파수 필터링 등)
+  - 신호 처리 도구(저역/고역/대역 필터, FIR/IIR 등)
+
+
+----------
+
+다음은 **“Exact+Symbolic C++ 라이브러리 명세(v2)”** — `π` 뿐 아니라 `√k`, `log k` 같은 **이름 있는 초월/대수 상수까지 유리 계수와 함께 보존**하도록 처음부터 설계한 사양입니다.
+전제: **기존 bigint / rational / irrational / complex 구현과 융합**
+
+---
+
+# 1. 목표
+
+* **표현식 정확성 유지**: `15π`, `3√2`, `7 ln 2` 등은 **유리 계수 × (기호 상수들의 곱)** 형태로 내부 보존. `3π*5 → 15π`, `2√2 * 3√2 → 12` 등 규칙적 단순화.
+* **온디맨드 정밀도**: 수치화가 필요한 시점(출력/비교/근사)까진 지연 평가; 필요 정밀도까지 증분. (AOSP ExactCalculator의 CR/정밀도 증분 아이디어 계승) ([android.googlesource.com][2])
+* **백엔드 재사용**:
+
+내부적으로 다음을 사용. 실제로는 우리가 래핑한 BigInt 등을 사용할 것!!!
+  * 정수: `boost::multiprecision::cpp_int`
+  * 유리수: `boost::multiprecision::cpp_rational`
+  * 실수 근사: `boost::multiprecision::cpp_bin_float_*` (또는 사용자 제공형)
+  * 복소: `std::complex<ExactReal>` / `boost::multiprecision::cpp_complex_quad` 계열과 상호운용
+    **reinvent 금지 — Boost 우선 채택**. ([original.boost.org][1])
+* (옵션) **엄밀/정확반올림 백엔드 브리지**: MPFR(실), MPC(복소), Arb(ball)로 교차검증/정확 반올림·오차경계 확보 가능. ([mpfr.org][3])
+
+---
+
+# 2. 핵심 개념: “유리 × 기호요소 멀티셋 × (일반 실수 CR)”
+
+AOSP의 `UnifiedReal = BoundedRational × CR`를 일반화: **여러 개의 “이름 있는 상수”를 지수와 함께 보존**하는 구조. ([android.googlesource.com][4])
+
+```cpp
+namespace exact {
+
+using BigInt    = boost::multiprecision::cpp_int;          // 재사용
+using Rational  = boost::multiprecision::cpp_rational;     // 재사용
+
+// 2.1 이름 있는 상수의 원자(tag)
+enum class SymKind { Pi, E, Sqrt, Ln }; // 최소 코어 (확장 가능)
+struct SymAtom {
+  SymKind kind;
+  BigInt  k;        // Sqrt(k), Ln(k)에서의 양의 정수 k (약분/정규화 대상)
+  // hash/equality 제공
+};
+
+// 2.2 기호 요소: atom^ (p/q) 지수 (루트/거듭제곱 일반화)
+struct SymFactor {
+  SymAtom atom;
+  Rational exponent; // 예: sqrt(2)= SymAtom{Sqrt,2}^1  OR  atom{2}^{1/2}로 내부 표준화 둘 중 택1
+};
+
+// 2.3 기호 서명: SymFactor들의 멀티셋(정규화 보장)
+struct SymSignature {
+  std::vector<SymFactor> factors; // 정렬/병합 규칙으로 canonical 유지
+  // 곱셈 시 지수 합, sqrt·ln 항등식에 따라 축약/정규화
+};
+
+// 2.4 일반 실수부(지연평가): Constructive Real or MPFR/Arb 래퍼
+class CR; // 지연 근사 생성자 (AOSP CR 유사 설계)  // 구현은 백엔드 선택
+          // 필요 시 mpfr_t, arb_t 브리지
+
+// 2.5 통합 실수
+class ExactReal {
+  Rational     rat_;    // 유리 계수 (약분)
+  SymSignature sym_;    // 기호 요소 (π, ln k, sqrt k, …)
+  std::shared_ptr<CR> cr_; // 순수 수치부(기호화 실패/혼합 연산 폴백)
+  // 불변식: 값 = rat_ × eval(sym_) × eval(cr_)
+};
+
+}
+```
+
+* **정규화 규칙**(요점):
+
+  * `sqrt(a) * sqrt(a) → a` (기호부분 소거: `SymKind::Sqrt` ↔ 지수 1/2)
+  * `ln(a) + ln(b) → ln(ab)`(덧셈이 아닌 **함수 규칙** 적용 시에만); `exp(ln a) → a`
+  * `π`는 독립 원자(곱셈·스칼라배만 결합)
+  * `ln(k), sqrt(k)`의 **k는 square-free factorization/약분**으로 canonical 유지
+  * 기호 서명이 동일할 때만 덧셈 결합 가능(“같은 종류끼리만 더한다”), 아니면 수치부로 합산
+
+AOSP가 `15×π`처럼 **유리×상수**를 분리해 들고 가는 전략을 일반화한 형태. ([android.googlesource.com][4])
+
+---
+
+# 3. API (요약, 예시(너가 봤을 때 변경 필요하면 너가 알아서 최적으로 수정))
+
+```cpp
+namespace exact {
+
+struct Context {
+  // 수치 백엔드 정책
+  enum Backend { CR_PURE, MPFR, ARB }; // MPC는 Complex에서 자동 사용
+  Backend backend = CR_PURE;
+  int start_prec_bits = 256;  // 근사 시작 정밀도
+  int max_prec_bits   = 8192; // 상한
+  int max_refine      = 8;    // 재평가 스텝
+  // MPFR rounding, Arb ball radius 목표 등도 포함
+};
+
+// 생성
+ExactReal from(BigInt);         // zero-copy 래핑
+ExactReal from(const Rational&);
+ExactReal pi(); ExactReal e();
+ExactReal sqrt_int(unsigned long k);   // √k (k>0, square-free 정규화)
+ExactReal ln_int(unsigned long k);     // ln(k) (k>1)
+
+// 산술
+ExactReal operator+(const ExactReal&, const ExactReal&); // 서명 동일 시 유리계수 결합, 아니면 수치
+ExactReal operator-(const ExactReal&, const ExactReal&);
+ExactReal operator*(const ExactReal&, const ExactReal&); // 기호지수 병합/소거
+ExactReal operator/(const ExactReal&, const ExactReal&);
+ExactReal pow(const ExactReal& x, const ExactReal& y);   // 유리 지수 → 기호화 시도
+
+// 초월/특수
+ExactReal exp(const ExactReal&);   // exp(ln k)→k, exp(a*ln k)→k^a(가능 시)
+ExactReal log(const ExactReal&);   // log(k^p)→p ln k (k 양의 유리/정수)
+ExactReal sqrt(const ExactReal&);  // sqrt(k * r) → sqrt(k) * sqrt(r) with 규칙 적용
+ExactReal sin(const ExactReal&);   // (기호 결합 어려우면 수치)
+ExactReal cos(const ExactReal&);
+
+// 판정/표현
+bool     is_rational_exact(const ExactReal&, Rational* out_if_true);
+int      compare(const ExactReal&, const ExactReal&, Context&); // 필요시 정밀도 증분
+std::string to_string(const ExactReal&, int digits, Context&);  // 마지막 자리 < 1 보증(달성 시)
+
+}
+```
+
+* **정밀도/반올림**: `to_string(d)` 호출 시 내부 정밀도 증분 루프. MPFR/MPC 백엔드면 **정확 반올림 모드 준수**, Arb면 **ball radius < 0.5 ULP** 달성까지 증분. ([mpfr.org][3])
+
+---
+
+# 4. 연산 규약(핵심 케이스)
+
+* **스칼라 결합**
+
+  * `a·π * b·π  = (ab)·π^2` → `π^2`는 더 단순화 불가(그 자체로 기호 유지).
+  * `2√2 * 3√2 = (6)·(√2·√2) = 12` (정규화로 √ 소거)
+* **로그/지수**
+
+  * `log(k)`는 `SymAtom{Ln,k}`로 유지.
+  * `exp(p·ln k) → k^p` (`p`가 유리면 `Rational` 지수로 `SymFactor`에 병합).
+  * `log(a*b)`는 내부가 **정수/유리**일 때만 `ln(ab)`로 규칙 적용.
+* **덧셈**
+
+  * `15π + 2π = 17π` (서명 같음).
+  * `3√2 + 2√3` → 서로 다른 서명 → 수치 합산(기호 유지 불가).
+* **제곱/루트**
+
+  * `sqrt(k)*sqrt(m) = sqrt(km)` → 내부에서 square-free 분해 → `c·sqrt(sf)`로 정규화.
+
+> 위 규약은 AOSP `UnifiedReal`이 하던 “제한적 symbolic”을 **π/√/ln 전반으로 확장**한 것입니다. ([android.googlesource.com][4])
+
+---
+
+# 5. 백엔드/상호운용
+
+* **Boost 우선 재사용**
+
+  * 정수/유리: `cpp_int`, `cpp_rational` (내부 저장·입출력·약분 전부 Boost 활용) ([original.boost.org][1])
+  * 실수 근사: `cpp_bin_float_50/100/...` 또는 가변정밀 `number<cpp_bin_float>`로 컨텍스트 관리. ([boost.org][5])
+  * 복소: `std::complex<ExactReal>` 래핑 + (옵션) MPC 브리지로 고정정밀 정확반올림 지원. ([multiprecision.org][6])
+* **CR/MPFR/Arb 브리지 (옵션)**
+
+  * **CR_PURE**: AOSP `CR` 스타일의 “요청 정밀도 → 근사” 오브젝트 그래프. ([android.googlesource.com][2])
+  * **MPFR**: 올바른 반올림·예외 플래그 모델 사용. 컨텍스트 정밀 증분/반올림 모드 노출. ([mpfr.org][3])
+  * **MPC**(복소): 실·허수 동시 정확 반올림. ([multiprecision.org][6])
+  * **Arb**: `arb/acb` ball arithmetic로 자동 오차경계; `digits` 충족까지 반경 축소. ([arblib.org][7])
+
+---
+
+# 6. 정규화/캐넌니컬 알고리즘
+
+1. **입력 정규화**
+
+   * `ln(k)`: `k`는 `BigInt`로 받고 `k>1` 확인, 소인수분해로 **정규형** 유지(`ln(p1^a1 …) = a1 ln p1 + …`는 “기호 덧셈”이 아닌 **서명**에 `atom{Ln, pi}` 여러 개로 표현).
+   * `sqrt(k)`: `k = c^2 * sf`로 분해 → `rat_ *= c` , `SymFactor{Sqrt,sf}^1`.
+2. **곱셈/나눗셈**
+
+   * 동일 `atom`는 **지수 합/차**, 지수 0이면 제거.
+3. **멱/루트**
+
+   * `pow(x, p/q)`에서 `x`의 `SymFactor` 지수에 `p/q` 곱. 유리부는 가능한 범위에서 유리화.
+4. **덧셈**
+
+   * `sym_` 동치(동일 원자/순서/지수)면 `rat_` 합. 아니면 `cr_` 수치 합으로 폴백.
+5. **캐시**
+
+   * `SymSignature` 해시키로 CSE; 수치 근사는 컨텍스트 정밀도 키로 캐시.
+
+---
+
+# 7. 출력/반올림
+
+* 기본 문자열 포맷:
+
+  * `rat_` 정수이고 `sym_` 비어있지 않으면 `"{rat}·π^a · (√k)^b · (ln m)^c …"`
+  * `sym_` 비어있으면 유리/실수 표준 출력(자리수·지수표기 옵션).
+* `to_string(digits)`:
+
+  * 순수 기호항만 있으면 **기호 그대로** 출력.
+  * 혼합이면 **수치화**: 컨텍스트 기반 증분정밀 → 마지막 자리 < 1 ULP(또는 ball radius) 충족 시 반환. ([mpfr.org][3])
+
+---
+
+# 8. 복소수
+
+```cpp
+template<class Scalar = ExactReal>
+class Complex {
+  Scalar re_, im_;
+  // 연산: +, -, *, /, conj, abs/arg, exp/log/sin/cos/...
+  // 규칙: 실수부/허수부 각각 위 규약 적용, MPC/Arb 브리지로 정확반올림/ball 보장 가능
+};
+```
+
+* `exp(iπ) = -1` 등 **특수 항등**은 선택적 규칙 테이블로 제공(안전 범위 내).
+* MPC/Arb가 있을 때, 수치화 단계에서 해당 백엔드로 위임. ([multiprecision.org][6])
+
+---
+
+# 9. 상호운용 (do not reinvent)
+
+* **입출력**
+
+  * `ExactReal ↔ cpp_int/cpp_rational/cpp_bin_float` 변환 제공(명시적).
+* **Boost.Math** 연동
+
+  * 가능 연산은 **Boost.Math** 함수에 위임(단, 기호 보존 실패 시에만). ([original.boost.org][1])
+* **유리 판정**
+
+  * `is_rational_exact()`는 `sym_` 비어 있고 `cr_`가 null일 때만 true.
+
+---
+
+# 10. 에러/도메인
+
+* `log(non-positive)`, `sqrt(negative)` 등은 `DomainError`.
+* 정밀 증분 한계 초과 → `InexactButBounded` 또는 `Divergence`.
+* 백엔드 오류는 `BackendError`.
+
+---
+
+# 11. 테스트
+
+* **기호 결합 케이스**: `3π*5=15π`, `2√2*3√2=12`, `log(2)+log(8)=3 log 2`, `exp((3/2) ln 2)=2^(3/2)=2√2`.
+* **수치 정확도**: MPFR/MPC 교차검증(정확 반올림), Arb는 목표 자리수에서 ball radius 확인. ([mpfr.org][3])
+* **회귀**: AOSP ExactCalculator 공개 케이스 기반. ([android.googlesource.com][4])
+
+---
+
+# 12. 배경 레퍼런스
+
+* AOSP ExactCalculator / external `CR`: **지연평가 Constructive Real, “표시 마지막 자리 < 1”** 설계. ([android.googlesource.com][2])
+* Boost.Multiprecision: **bigint/rational/fp/complex 타입 스택** 문서(재사용). ([original.boost.org][1])
+* MPFR: **정확 반올림·반올림모드/예외**. ([mpfr.org][3])
+* MPC: **임의정밀 복소 정확 반올림**. ([multiprecision.org][6])
+* Arb(acb): **rigorous ball arithmetic**(실·복소). ([arblib.org][7])
+
+---
+
+[1]: https://original.boost.org/doc/libs/master/libs/multiprecision/doc/html/boost_multiprecision/intro.html?utm_source=chatgpt.com "Introduction - master"
+[2]: https://android.googlesource.com/platform/external/crcalc/%2B/6db978c639e9bd5ac63fd88cbf3765d8c0fb3271/src/com/hp/creals/CR.java?utm_source=chatgpt.com "src/com/hp/creals/CR.java - platform/external/crcalc"
+[3]: https://www.mpfr.org/mpfr-current/mpfr.html?utm_source=chatgpt.com "GNU MPFR 4.2.2"
+[4]: https://android.googlesource.com/platform/packages/apps/ExactCalculator/?utm_source=chatgpt.com "platform/packages/apps/ExactCalculator - Git at Google"
+[5]: https://www.boost.org/doc/libs/latest/libs/multiprecision/doc/html/boost_multiprecision/tut/floats/cpp_bin_float.html?utm_source=chatgpt.com "cpp_bin_float"
+[6]: https://www.multiprecision.org/?utm_source=chatgpt.com "GNU MPC"
+[7]: https://arblib.org/?utm_source=chatgpt.com "Arb - a C library for arbitrary-precision ball arithmetic — Arb ..."
+
+----------
+
+# 선형대수 범용 강화
+현재 LU/QR/Cholesky/대칭 고유값만 있으므로, SVD, 일반(비대칭) 고유분해, Schur, LDLᵀ, LQ/QL, Householder/Gram-Schmidt 기반 직교화, Moore-Penrose pseudo-inverse, rank/condition number 계산.
+희소 행렬 지원(압축 저장, CG/GMRES 등 iterative solver), 대규모 선형 시스템/최소제곱, 행렬지수·로그·제곱근, 다항 해석(Characteristic polynomial, companion matrix).
+복소수·정수 행렬, 블록 행렬 연산, Kronecker/Hadamard 곱, 벡터화 유틸, 자동 미분과의 연동을 고려한 Jacobian/Hessian 계산기.
+
+test6.cpp로 이번에 구현한 위 기능을 테스트 하는 코드를 작성할 것.
+
+# Dense Linalg Extensions
+- Implement additional factorizations: LDLᵀ for symmetric indefinite, SVD (Golub–Reinsch or QR-based), real Schur decomposition, LQ/QL, Householder vs. Gram-Schmidt orthogonalization options.
+- Provide derived utilities: Moore-Penrose pseudo-inverse, rank estimation, condition number metrics, null-space/kernel/image extraction.
+- Add block-matrix operations, Kronecker, Hadamard products, and vectorization helpers (vec/mat reshape).
+- Ensure complex matrix paths (Hermitian LDLᵀ, unitary factors) and exact scalar compatibility where feasible.
+- Tests: factorization reassembly accuracy, orthogonality checks, pseudo-inverse verification (A*A⁺*A ≈ A), condition-number sanity.
+
+# Matrix Functions & Analysis
+- Implement matrix exponential/logarithm/square root with scaling-and-squaring + Padé or Schur-based methods; expose API that selects algorithms based on size/conditioning.
+- Add characteristic polynomial computation (Hessenberg/Leverrier) and companion-matrix builder; allow root extraction hooks.
+- Provide Jacobian/Hessian builders that accept callable functors and use numerical/automatic differentiation hooks once available; structure outputs to work with dense/sparse/backends.
+- Tests: compare exp/log/sqrt results against series for small cases, verify polynomial coefficients against known matrices, Jacobian/Hessian consistency against analytical derivatives for sample functions.
+
+# Sparse Infrastructure
+- Define sparse storage classes (CSR, CSC, optional COO) with constructors from dense or triplet lists; include iterators, conversion utilities, and basic arithmetic (scale, add, transpose).
+- Implement iterative solvers: Conjugate Gradient (SPD), BiCGStab, GMRES with restart, optional ILU/IC preconditioners; make them generic over scalar types and provide convergence criteria and diagnostics.
+- Provide sparse matrix–vector operations, norm estimators, and utilities for matrix reordering (e.g., reorderings left for future expansion).
+- Tests: compare sparse->dense conversions, solver accuracy on known systems (Poisson, random SPD), convergence behavior with different tolerances.
+
+# High-Level Solvers & Least Squares
+- Build unified linear-system front end that selects dense/sparse algorithms based on matrix traits, with hooks for user overrides and diagnostics (iterations, residuals).
+- Implement robust least-squares routines (dense QR/SVD, sparse LSQR/CGNR) with weighting and regularization options (ridge/Lasso scaffolding).
+- Integrate condition-risk reporting, residual/error bounds, and fallback strategies when primary methods fail.
+- Ensure compatibility with BigFloat/Exact/Complex inputs where numerically reasonable.
+- Tests: solve benchmark problems (Hilbert matrices, over/underdetermined systems), validate solution quality and diagnostic reporting across pathways.
